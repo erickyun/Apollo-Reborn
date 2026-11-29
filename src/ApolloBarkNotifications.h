@@ -82,6 +82,13 @@ NSString *ApolloBarkSelectedSoundName(void);
 // builds never mint one; their real APNs token plays this role.)
 NSString *ApolloBarkSyntheticTokenHex(void);
 
+// Opt-in, verified backend identity. Scoped to the configured backend URL;
+// only a successful read-only watcher probe can offer to save this value.
+NSString *ApolloBarkPinnedDeviceTokenHex(void);
+NSData *ApolloBarkPinnedDeviceTokenData(void);
+BOOL ApolloBarkSaveVerifiedDeviceToken(NSString *token, NSURL *verifiedBackend);
+
+
 // The same token as the raw 32 bytes, for feeding Apollo's
 // didRegisterForRemoteNotificationsWithDeviceToken:. Apollo hex-encodes the
 // NSData, round-tripping to exactly ApolloBarkSyntheticTokenHex(). Returns

@@ -583,7 +583,7 @@ static BOOL ApolloWatcherProbeValidIdentifier(NSString *value, BOOL token) {
 
 @interface CustomAPIViewController ()
 - (void)testWatcherAPI;
-- (void)runWatcherAPIProbeWithAccountID:(NSString *)accountID;
+- (void)runWatcherAPIProbeWithAccountID:(NSString *)accountID manualToken:(NSString *)manualToken;
 @property (nonatomic) BOOL resolvingRestoreFolder;
 // Hub only: whether the Setup section last rendered its "add a Reddit key"
 // footer, so viewWillAppear reloads that section only when the answer flips.
@@ -4535,10 +4535,16 @@ static NSDictionary *ApolloWidgetAccountCredentials(void) {
         return;
     }
     UIAlertController *prompt = [UIAlertController alertControllerWithTitle:@"Test Watcher API"
-        message:@"Leave the Reddit account ID blank to use the backend's single-account lookup. If multiple accounts are registered, enter the Reddit user ID (not username). This test only reads existing watchers."
+        message:@"Enter your Reddit user ID, not username. Optionally enter the existing device token verified on your own backend. The test is read-only; a successful manual lookup can offer to save the identity locally."
         preferredStyle:UIAlertControllerStyleAlert];
     [prompt addTextFieldWithConfigurationHandler:^(UITextField *field) {
         field.placeholder = @"Reddit ID (optional)";
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    }];
+    [prompt addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.placeholder = @"Existing device token (optional)";
+        field.secureTextEntry = YES;
         field.autocorrectionType = UITextAutocorrectionTypeNo;
         field.autocapitalizationType = UITextAutocapitalizationTypeNone;
     }];
@@ -4553,12 +4559,19 @@ static NSDictionary *ApolloWidgetAccountCredentials(void) {
             });
             return;
         }
-        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf runWatcherAPIProbeWithAccountID:accountID]; });
+        NSString *manual = [[(prompt.textFields.lastObject.text ?: @"") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
+        if (manual.length && (!accountID.length || !ApolloWatcherProbeValidIdentifier(manual, YES) || manual.length < 64 || manual.length > 200)) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf showAlertWithTitle:@"Invalid Identity" message:@"A manual device token requires an explicit Reddit ID and a complete hexadecimal token (64–200 characters)."];
+            });
+            return;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf runWatcherAPIProbeWithAccountID:accountID manualToken:manual]; });
     }]];
     [self presentViewController:prompt animated:YES completion:nil];
 }
 
-- (void)runWatcherAPIProbeWithAccountID:(NSString *)accountID {
+- (void)runWatcherAPIProbeWithAccountID:(NSString *)accountID manualToken:(NSString *)manualToken {
     NSURL *base = ApolloNotificationBackendBaseURL();
     if (!base || base.user.length || base.password.length) {
         [self showAlertWithTitle:@"Invalid Backend" message:@"A backend URL without embedded login credentials is required."];
@@ -4569,7 +4582,16 @@ static NSDictionary *ApolloWidgetAccountCredentials(void) {
     NSString *synthetic = [defaults stringForKey:UDKeyBarkSyntheticDeviceToken];
     NSMutableArray<NSString *> *tokens = [NSMutableArray array];
     NSMutableArray<NSString *> *labels = [NSMutableArray array];
-    if (ApolloWatcherProbeValidIdentifier(last, YES)) {
+    NSString *pin = ApolloBarkPinnedDeviceTokenHex();
+    if (manualToken.length) {
+        [tokens addObject:manualToken];
+        [labels addObject:@"Manually verified device"];
+    }
+    if (ApolloWatcherProbeValidIdentifier(pin, YES) && ![tokens containsObject:pin]) {
+        [tokens addObject:pin];
+        [labels addObject:@"Pinned Bark device"];
+    }
+    if (ApolloWatcherProbeValidIdentifier(last, YES) && ![tokens containsObject:last.lowercaseString]) {
         [tokens addObject:last.lowercaseString];
         [labels addObject:@"Last registered device"];
     }
@@ -4597,6 +4619,7 @@ static NSDictionary *ApolloWidgetAccountCredentials(void) {
     NSURLSession *session = [NSURLSession sessionWithConfiguration:config delegate:[ApolloWatcherProbeSessionDelegate new] delegateQueue:nil];
     UIAlertController *spinner = [UIAlertController alertControllerWithTitle:@"Testing Watcher API…" message:@"Read-only request" preferredStyle:UIAlertControllerStyleAlert];
     [self presentViewController:spinner animated:YES completion:^{
+        __block BOOL manualVerified = NO;
         NSMutableArray<NSString *> *results = [NSMutableArray array];
         for (NSUInteger i = 0; i < tokens.count; i++) [results addObject:@""];
         dispatch_group_t group = dispatch_group_create();
@@ -4630,6 +4653,8 @@ static NSDictionary *ApolloWidgetAccountCredentials(void) {
                 ApolloLog(@"[WatcherDiag] manual probe candidate=%lu explicitAccount=%d status=%ld count=%ld errorCode=%ld", (unsigned long)i, accountID.length > 0, (long)status, (long)count, (long)(error ? error.code : 0));
                 dispatch_async(dispatch_get_main_queue(), ^{
                     results[i] = [NSString stringWithFormat:@"%@: %@", label, outcome];
+                    if (manualToken.length && [tokens[i] isEqual:manualToken] && !error && status == 200 && count > 0)
+                        manualVerified = YES;
                     dispatch_group_leave(group);
                 });
             }] resume];
@@ -4638,7 +4663,22 @@ static NSDictionary *ApolloWidgetAccountCredentials(void) {
             [session finishTasksAndInvalidate];
             NSString *message = [NSString stringWithFormat:@"%@\n\n%@", summary, [results componentsJoinedByString:@"\n\n"]];
             [spinner dismissViewControllerAnimated:YES completion:^{
-                [self showAlertWithTitle:@"Watcher API Diagnostics" message:message];
+                if (!manualVerified) {
+                    [self showAlertWithTitle:@"Watcher API Diagnostics" message:message];
+                    return;
+                }
+                UIAlertController *confirm = [UIAlertController alertControllerWithTitle:@"Watcher API Diagnostics"
+                    message:[message stringByAppendingString:@"\n\nUse this verified device identity for Bark on this backend? This saves only a local setting. Restart Apollo afterwards."]
+                    preferredStyle:UIAlertControllerStyleAlert];
+                [confirm addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+                [confirm addAction:[UIAlertAction actionWithTitle:@"Use Verified Device" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+                    BOOL saved = ApolloBarkSaveVerifiedDeviceToken(manualToken, base);
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [self showAlertWithTitle:saved ? @"Device Identity Saved" : @"Not Saved"
+                            message:saved ? @"Force-close and reopen Apollo. Keep Bark Delivery enabled." : @"The backend or Bark configuration changed. Run the test again."];
+                    });
+                }]];
+                [self presentViewController:confirm animated:YES completion:nil];
             }];
         });
     }];
@@ -5084,6 +5124,11 @@ static NSURL *ApolloWriteExportedLogFile(NSString *logs) {
 #pragma mark - Switch Actions
 
 - (void)barkNotificationsSwitchToggled:(UISwitch *)sender {
+    if (!sender.isOn && (ApolloBarkPinnedDeviceTokenHex() || !ApolloPushNotificationsSupported())) {
+        [sender setOn:YES animated:YES];
+        [self showAlertWithTitle:@"Bark Device Protected" message:@"Turning off Bark can remove a device and its watchers. Keep Bark enabled; use backed-up server-side administration to retire this identity."];
+        return;
+    }
     [[NSUserDefaults standardUserDefaults] setBool:sender.isOn forKey:UDKeyBarkNotificationsEnabled];
 
     if (sender.isOn) {
@@ -5104,14 +5149,8 @@ static NSURL *ApolloWriteExportedLogFile(NSString *logs) {
         return;
     }
 
-    // Unentitled build turning Bark off: nothing can deliver to this build
-    // anymore, and Bark send failures never delete device rows server-side
-    // (by design), so retiring the synthetic registration explicitly is the
-    // only way to stop the backend pushing to the Bark app forever.
-    NSString *synthetic = [[NSUserDefaults standardUserDefaults] stringForKey:UDKeyBarkSyntheticDeviceToken];
-    if (synthetic.length > 0 && ApolloIsNotificationBackendConfigured()) {
-        ApolloBarkDeleteBackendDevice(synthetic);
-    }
+    // The guard above prevents disabling Bark on an unentitled install.
+    // Never delete the device as a side effect of this preference.
 }
 
 - (void)usageHeartbeatSwitchToggled:(UISwitch *)sender {

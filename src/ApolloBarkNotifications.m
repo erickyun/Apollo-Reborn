@@ -222,6 +222,46 @@ BOOL ApolloBarkModeActive(void) {
         && ApolloIsNotificationBackendConfigured();
 }
 
+// MARK: - Verified Bark identity
+static NSString *const kApolloBarkVerifiedIdentity = @"ApolloBarkVerifiedDeviceIdentity";
+
+static BOOL ApolloBarkIdentityValid(NSString *hex) {
+    if (![hex isKindOfClass:NSString.class] || hex.length < 64 || hex.length > 200 || hex.length % 2) return NO;
+    NSCharacterSet *bad = [[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdefABCDEF"] invertedSet];
+    return [hex rangeOfCharacterFromSet:bad].location == NSNotFound;
+}
+
+NSString *ApolloBarkPinnedDeviceTokenHex(void) {
+    NSDictionary *record = [NSUserDefaults.standardUserDefaults dictionaryForKey:kApolloBarkVerifiedIdentity];
+    NSURL *base = ApolloNotificationBackendBaseURL();
+    NSString *token = record[@"token"];
+    if (!base || ![record[@"backend"] isEqual:base.absoluteString] || !ApolloBarkIdentityValid(token)) return nil;
+    return token.lowercaseString;
+}
+
+NSData *ApolloBarkPinnedDeviceTokenData(void) {
+    NSString *hex = ApolloBarkPinnedDeviceTokenHex();
+    if (!hex) return nil;
+    NSMutableData *data = [NSMutableData dataWithCapacity:hex.length / 2];
+    for (NSUInteger i = 0; i < hex.length; i += 2) {
+        unsigned int byte = 0;
+        if (![[NSScanner scannerWithString:[hex substringWithRange:NSMakeRange(i, 2)]] scanHexInt:&byte]) return nil;
+        uint8_t b = (uint8_t)byte;
+        [data appendBytes:&b length:1];
+    }
+    return data;
+}
+
+BOOL ApolloBarkSaveVerifiedDeviceToken(NSString *token, NSURL *verifiedBackend) {
+    NSURL *base = ApolloNotificationBackendBaseURL();
+    if (!ApolloBarkModeActive() || !base || ![base.absoluteString isEqual:verifiedBackend.absoluteString] ||
+        !ApolloBarkIdentityValid(token)) return NO;
+    [NSUserDefaults.standardUserDefaults setObject:@{@"backend":base.absoluteString, @"token":token.lowercaseString}
+                                            forKey:kApolloBarkVerifiedIdentity];
+    ApolloLog(@"[WatcherDiag] verified Bark identity saved locally");
+    return YES;
+}
+
 // MARK: - Synthetic device token
 
 NSString *ApolloBarkSyntheticTokenHex(void) {
@@ -391,7 +431,8 @@ void ApolloBarkSyncBackendDeviceTransport(void) {
     // synthetic one on free sideloads — stashed by the didRegister hook). A
     // free sideload that hasn't registered yet falls back to the synthetic
     // token it WILL register with, so the row it creates stays valid.
-    NSString *tokenHex = [[NSUserDefaults standardUserDefaults] stringForKey:UDKeyLastDeviceTokenHex];
+    NSString *tokenHex = ApolloBarkModeActive() ? ApolloBarkPinnedDeviceTokenHex() : nil;
+    if (!tokenHex.length) tokenHex = [[NSUserDefaults standardUserDefaults] stringForKey:UDKeyLastDeviceTokenHex];
     if (tokenHex.length == 0 && !ApolloPushNotificationsSupported()) {
         tokenHex = ApolloBarkSyntheticTokenHex();
     }
@@ -449,6 +490,12 @@ void ApolloBarkSyncBackendDeviceTransport(void) {
 // MARK: - Backend device cleanup
 
 void ApolloBarkDeleteBackendDevice(NSString *tokenHex) {
+    // Deleting a device cascades to its watchers. Never retire a Bark device
+    // automatically; administrative cleanup must be deliberate and backed up.
+    if (ApolloBarkModeActive() || ApolloBarkPinnedDeviceTokenHex()) {
+        ApolloLog(@"[WatcherDiag] prevented automatic Bark device cleanup");
+        return;
+    }
     if (tokenHex.length == 0) return;
     NSURL *base = ApolloNotificationBackendBaseURL();
     if (!base) return;

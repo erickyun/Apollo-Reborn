@@ -253,6 +253,42 @@ static NSString *ApolloNotificationBackendLogRoute(NSString *path) {
     return [out componentsJoinedByString:@"/"];
 }
 
+static BOOL ApolloIsConfiguredBackendURL(NSURL *url) {
+    NSURL *base = ApolloNotificationBackendBaseURL();
+    return url.host.length && [url.host.lowercaseString isEqual:base.host.lowercaseString] &&
+        [url.scheme.lowercaseString isEqual:base.scheme.lowercaseString] &&
+        ((url.port == nil && base.port == nil) || [url.port isEqual:base.port]);
+}
+
+BOOL ApolloShouldProtectBarkDeviceDelete(NSURLRequest *request) {
+    if (!request || ![request.HTTPMethod.uppercaseString isEqual:@"DELETE"]) return NO;
+    if (!ApolloBarkModeActive() && !ApolloBarkPinnedDeviceTokenHex()) return NO;
+    NSURL *url = request.URL;
+    if (![ApolloLegacyBackendHosts() containsObject:url.host.lowercaseString ?: @""] && !ApolloIsConfiguredBackendURL(url)) return NO;
+    NSArray<NSString *> *parts = [url.path componentsSeparatedByString:@"/"];
+    return parts.count == 4 && [parts[1] isEqual:@"v1"] && [parts[2] isEqual:@"device"] && parts[3].length > 0;
+}
+
+NSData *ApolloBarkPinnedRegistrationData(NSURLRequest *request, NSData *data) {
+    if (!ApolloBarkModeActive() || ![request.HTTPMethod.uppercaseString isEqual:@"POST"] ||
+        !ApolloPathIsDeviceRegistration(request.URL.path) || !data.length) return nil;
+    // Only native (legacy host) requests; the direct Bark sync already uses
+    // the verified identity. Do not mutate unrelated uploads.
+    if (![ApolloLegacyBackendHosts() containsObject:request.URL.host.lowercaseString ?: @""]) return nil;
+    NSString *pin = ApolloBarkPinnedDeviceTokenHex();
+    if (!pin) return nil;
+    id parsed = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:NULL];
+    if (![parsed isKindOfClass:NSMutableDictionary.class]) return nil;
+    NSMutableDictionary *body = parsed;
+    NSString *tokenKey = nil;
+    for (NSString *key in body) {
+        if ([key caseInsensitiveCompare:@"apnsToken"] == NSOrderedSame) { tokenKey = key; break; }
+    }
+    if (!tokenKey || ![body[tokenKey] isKindOfClass:NSString.class]) return nil;
+    body[tokenKey] = pin;
+    return [NSJSONSerialization dataWithJSONObject:body options:0 error:NULL];
+}
+
 NSURLRequest *ApolloRewriteRequestForNotificationBackend(NSURLRequest *request) {
     if (!request) return nil;
     NSURL *requestURL = request.URL;
@@ -278,6 +314,17 @@ NSURLRequest *ApolloRewriteRequestForNotificationBackend(NSURLRequest *request) 
     components.port = baseComponents.port;
     components.user = baseComponents.user;
     components.password = baseComponents.password;
+
+    // Keep native device-scoped routes on the verified device after a re-sign.
+    // Never substitute on DELETE of the device itself (blocked at resume).
+    NSString *pin = ApolloBarkModeActive() ? ApolloBarkPinnedDeviceTokenHex() : nil;
+    NSArray<NSString *> *parts = [components.path componentsSeparatedByString:@"/"];
+    if (pin && parts.count >= 4 && [parts[1] isEqual:@"v1"] && [parts[2] isEqual:@"device"] &&
+        parts[3].length && !ApolloShouldProtectBarkDeviceDelete(request)) {
+        NSMutableArray<NSString *> *route = [parts mutableCopy];
+        route[3] = pin;
+        components.path = [route componentsJoinedByString:@"/"];
+    }
 
     NSURL *rewrittenURL = components.URL;
     if (!rewrittenURL) return nil;
@@ -351,7 +398,8 @@ NSURLRequest *ApolloRewriteRequestForNotificationBackend(NSURLRequest *request) 
                 // selected app icon (see ApolloBarkEffectivePushURL).
                 [mutable setValue:ApolloBarkEffectivePushURL().absoluteString forHTTPHeaderField:@"X-Apollo-Transport-Endpoint"];
             }
-            NSData *augmented = ApolloAugmentDeviceRegistrationBody(mutable.HTTPBody);
+            NSData *pinnedBody = ApolloBarkPinnedRegistrationData(request, mutable.HTTPBody);
+            NSData *augmented = ApolloAugmentDeviceRegistrationBody(pinnedBody ?: mutable.HTTPBody);
             if (augmented) {
                 mutable.HTTPBody = augmented;
                 [mutable setValue:[NSString stringWithFormat:@"%lu", (unsigned long)augmented.length] forHTTPHeaderField:@"Content-Length"];

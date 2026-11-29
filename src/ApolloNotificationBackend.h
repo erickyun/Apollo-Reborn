@@ -24,6 +24,11 @@ NSString *ApolloNotificationBackendRegistrationToken(void);
 // port replaced by the configured backend. Path, query, method, headers, and
 // body are preserved unchanged. Returns nil if no rewrite is needed.
 NSURLRequest *ApolloRewriteRequestForNotificationBackend(NSURLRequest *request);
+// Exact device-delete guard (does not match individual watcher deletes).
+BOOL ApolloShouldProtectBarkDeviceDelete(NSURLRequest *request);
+// Replace only a recognized native device registration JSON payload while
+// the user has explicitly pinned a verified Bark identity.
+NSData *ApolloBarkPinnedRegistrationData(NSURLRequest *request, NSData *data);
 
 // Fires GET <backendURL>/v1/health with a 5s timeout via the shared session.
 // Completion is dispatched on the main queue. `message` is suitable for

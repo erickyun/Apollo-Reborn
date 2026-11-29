@@ -2798,6 +2798,22 @@ static ApolloWatcherDiagnosticCompletion ApolloWatcherDiagnosticWrap(NSURLReques
 
 %hook NSURLSession
 
+- (NSURLSessionUploadTask *)uploadTaskWithRequest:(NSURLRequest *)request fromData:(NSData *)data {
+    NSData *pinned = ApolloBarkPinnedRegistrationData(request, data);
+    if (!pinned) return %orig;
+    NSMutableURLRequest *copy = [request mutableCopy];
+    [copy setValue:[NSString stringWithFormat:@"%lu", (unsigned long)pinned.length] forHTTPHeaderField:@"Content-Length"];
+    return %orig(copy, pinned);
+}
+
+- (NSURLSessionUploadTask *)uploadTaskWithRequest:(NSURLRequest *)request fromData:(NSData *)data completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completionHandler {
+    NSData *pinned = ApolloBarkPinnedRegistrationData(request, data);
+    if (!pinned) return %orig;
+    NSMutableURLRequest *copy = [request mutableCopy];
+    [copy setValue:[NSString stringWithFormat:@"%lu", (unsigned long)pinned.length] forHTTPHeaderField:@"Content-Length"];
+    return %orig(copy, pinned, completionHandler);
+}
+
 // Async image loaders (PINRemoteImage etc.) send no User-Agent on imgchest
 // requests, which its CDN rejects with 403; add one across every
 // task-creation entry point.
@@ -3229,6 +3245,13 @@ static ApolloWatcherDiagnosticCompletion ApolloWatcherDiagnosticWrap(NSURLReques
     // URL, redirect requests targeting the three legacy Apollo push hosts to
     // their own backend before the blocklist drops them. With no URL set this
     // returns nil and the legacy block-and-drop behavior below applies.
+    if (ApolloShouldProtectBarkDeviceDelete(request) || ApolloShouldProtectBarkDeviceDelete(currentRequest)) {
+        // Cancel instead of silently leaving a suspended task or pretending
+        // the server deleted a device. Individual watcher DELETEs are unchanged.
+        ApolloLog(@"[WatcherDiag] blocked destructive Bark device DELETE");
+        [(NSURLSessionTask *)(id)self cancel];
+        return;
+    }
     ApolloWatcherDiagnosticObserve(request, @"resume-before-rewrite");
     NSURLRequest *notifBackendRequest = ApolloRewriteRequestForNotificationBackend(request);
     if (notifBackendRequest) {
@@ -3443,6 +3466,11 @@ static ApolloWatcherDiagnosticCompletion ApolloWatcherDiagnosticWrap(NSURLReques
 // registers with transport=bark and delivery happens via the Bark app.
 %hook _TtC6Apollo11AppDelegate
 - (void)application:(UIApplication *)application didFailToRegisterForRemoteNotificationsWithError:(NSError *)error {
+    NSData *pinned = ApolloBarkModeActive() ? ApolloBarkPinnedDeviceTokenData() : nil;
+    if (pinned) {
+        [(id<UIApplicationDelegate>)self application:application didRegisterForRemoteNotificationsWithDeviceToken:pinned];
+        return;
+    }
     if (ApolloErrorIsMissingPushEntitlement(error)) {
         if (ApolloBarkModeActive()) {
             NSData *token = ApolloBarkSyntheticTokenData();
@@ -3460,13 +3488,11 @@ static ApolloWatcherDiagnosticCompletion ApolloWatcherDiagnosticWrap(NSURLReques
     %orig;
 }
 
-// If a REAL APNs token ever arrives (the user re-signed with a paid dev
-// account), the synthetic Bark device row on the backend becomes a stale
-// duplicate: Bark send failures deliberately never delete device rows, so
-// without this the user would get every notification twice (Bark + APNs).
-// Delete the synthetic registration before letting Apollo register the real
-// token.
+// In Bark mode the verified backend identity must survive APNs callbacks,
+// signing changes and launches. Never delete an old Bark device automatically.
 - (void)application:(UIApplication *)application didRegisterForRemoteNotificationsWithDeviceToken:(NSData *)deviceToken {
+    NSData *pinned = ApolloBarkModeActive() ? ApolloBarkPinnedDeviceTokenData() : nil;
+    if (pinned) deviceToken = pinned;
     if (deviceToken.length > 0) {
         NSMutableString *hex = [NSMutableString stringWithCapacity:deviceToken.length * 2];
         const uint8_t *bytes = (const uint8_t *)deviceToken.bytes;
@@ -3479,14 +3505,11 @@ static ApolloWatcherDiagnosticCompletion ApolloWatcherDiagnosticWrap(NSURLReques
         [[NSUserDefaults standardUserDefaults] setObject:hex forKey:UDKeyLastDeviceTokenHex];
         NSString *synthetic = [[NSUserDefaults standardUserDefaults] stringForKey:UDKeyBarkSyntheticDeviceToken];
         if (synthetic.length > 0 && ![hex isEqualToString:synthetic]) {
-            ApolloLog(@"[Bark] Real APNs token arrived; retiring the synthetic Bark device registration.");
-            ApolloBarkDeleteBackendDevice(synthetic);
-            // One-shot: drop the stored token so this doesn't refire every
-            // launch. A later free re-sign just generates a fresh one.
-            [[NSUserDefaults standardUserDefaults] removeObjectForKey:UDKeyBarkSyntheticDeviceToken];
+            // Preserve the old record: deleting it can cascade to watchers.
+            ApolloLog(@"[WatcherDiag] different device token observed; old Bark identity retained");
         }
     }
-    %orig;
+    %orig(application, deviceToken);
 }
 %end
 
@@ -3497,6 +3520,19 @@ static ApolloWatcherDiagnosticCompletion ApolloWatcherDiagnosticWrap(NSURLReques
 // the URLSession rewrite queue, and re-sync the backend device row the
 // moment the user picks a new icon so the very next notification wears it.
 %hook UIApplication
+- (void)registerForRemoteNotifications {
+    NSData *pinned = ApolloBarkModeActive() ? ApolloBarkPinnedDeviceTokenData() : nil;
+    id<UIApplicationDelegate> delegate = self.delegate;
+    if (pinned && [delegate respondsToSelector:@selector(application:didRegisterForRemoteNotificationsWithDeviceToken:)]) {
+        // Keep Apollo's native registration completion flow, but use the
+        // verified Bark identity rather than requesting a new Apple token.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [delegate application:self didRegisterForRemoteNotificationsWithDeviceToken:pinned];
+        });
+        return;
+    }
+    %orig;
+}
 - (void)setAlternateIconName:(NSString *)name completionHandler:(void (^)(NSError *error))completionHandler {
     void (^wrapped)(NSError *) = ^(NSError *error) {
         if (!error) {
