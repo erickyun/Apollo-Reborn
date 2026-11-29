@@ -560,7 +560,30 @@ static BOOL ApolloInterfaceSupportsBarScrollSettings(void) {
     return ApolloDuoUsesAdaptiveBars() || ApolloInterfaceSupportsPhoneTabBarControls();
 }
 
+// A diagnostic request contains the existing device identifier in its path.
+ // Do not follow redirects or send it to a different server.
+@interface ApolloWatcherProbeSessionDelegate : NSObject <NSURLSessionTaskDelegate>
+@end
+@implementation ApolloWatcherProbeSessionDelegate
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+ newRequest:(NSURLRequest *)request completionHandler:(void (^)(NSURLRequest *))completionHandler {
+    completionHandler(nil);
+}
+@end
+
+static BOOL ApolloWatcherProbeValidIdentifier(NSString *value, BOOL token) {
+    if (![value isKindOfClass:NSString.class] || value.length == 0) return NO;
+    if (token && (value.length % 2 != 0 || value.length > 512)) return NO;
+    if (!token && value.length > 32) return NO;
+    NSString *alphabet = token ? @"0123456789abcdefABCDEF" : @"0123456789abcdefghijklmnopqrstuvwxyz";
+    NSCharacterSet *invalid = [[NSCharacterSet characterSetWithCharactersInString:alphabet] invertedSet];
+    return [value rangeOfCharacterFromSet:invalid].location == NSNotFound;
+}
+
 @interface CustomAPIViewController ()
+- (void)testWatcherAPI;
+- (void)runWatcherAPIProbeWithAccountID:(NSString *)accountID;
 @property (nonatomic) BOOL resolvingRestoreFolder;
 // Hub only: whether the Setup section last rendered its "add a Reddit key"
 // footer, so viewWillAppear reloads that section only when the answer flips.
@@ -3634,10 +3657,15 @@ static NSInteger ApolloHeaderStylePickerValue(NSInteger index, BOOL blurAvailabl
         }
                                   onSelect:^{ [weakSelf testNotificationBackendConnection]; }];
 
+    ApolloSettingsRow *testWatcher =
+        [ApolloSettingsRow buttonRowWithID:@"notif.testWatcher"
+                                     title:@"Test Watcher API"
+                                    action:^{ [weakSelf testWatcherAPI]; }];
+
     return [ApolloSettingsSection sectionWithTitle:@"Notification Backend"
                                             footer:nil
                                               rows:@[ backendURL, registrationToken, barkSwitch, barkURL,
-                                                      testConnection, testBark ]];
+                                                      testConnection, testBark, testWatcher ]];
 }
 
 - (ApolloSettingsSection *)buildPrivacySection {
@@ -4496,6 +4524,124 @@ static NSDictionary *ApolloWidgetAccountCredentials(void) {
                      message:account
                          ? [NSString stringWithFormat:@"Setup code copied. %@. It includes your account login, so don't share it.", how]
                          : [NSString stringWithFormat:@"Setup code copied. %@ and removes any account you added before.", how]];
+}
+
+// Explicitly user-triggered GET-only probe. No registration, token generation,
+ // preference changes, push delivery, or watcher mutations.
+- (void)testWatcherAPI {
+    [self.view endEditing:YES];
+    if (!ApolloIsNotificationBackendConfigured()) {
+        [self showAlertWithTitle:@"Backend URL Required" message:@"Configure your notification backend first."];
+        return;
+    }
+    UIAlertController *prompt = [UIAlertController alertControllerWithTitle:@"Test Watcher API"
+        message:@"Leave the Reddit account ID blank to use the backend's single-account lookup. If multiple accounts are registered, enter the Reddit user ID (not username). This test only reads existing watchers."
+        preferredStyle:UIAlertControllerStyleAlert];
+    [prompt addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.placeholder = @"Reddit ID (optional)";
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    }];
+    [prompt addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [prompt addAction:[UIAlertAction actionWithTitle:@"Run Test" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        NSString *accountID = [[(prompt.textFields.firstObject.text ?: @"") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
+        if ([accountID hasPrefix:@"t2_"]) accountID = [accountID substringFromIndex:3];
+        if (accountID.length && !ApolloWatcherProbeValidIdentifier(accountID, NO)) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf showAlertWithTitle:@"Invalid Reddit ID" message:@"Use the base-36 Reddit user ID, optionally prefixed with t2_."];
+            });
+            return;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf runWatcherAPIProbeWithAccountID:accountID]; });
+    }]];
+    [self presentViewController:prompt animated:YES completion:nil];
+}
+
+- (void)runWatcherAPIProbeWithAccountID:(NSString *)accountID {
+    NSURL *base = ApolloNotificationBackendBaseURL();
+    if (!base || base.user.length || base.password.length) {
+        [self showAlertWithTitle:@"Invalid Backend" message:@"A backend URL without embedded login credentials is required."];
+        return;
+    }
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *last = [defaults stringForKey:UDKeyLastDeviceTokenHex];
+    NSString *synthetic = [defaults stringForKey:UDKeyBarkSyntheticDeviceToken];
+    NSMutableArray<NSString *> *tokens = [NSMutableArray array];
+    NSMutableArray<NSString *> *labels = [NSMutableArray array];
+    if (ApolloWatcherProbeValidIdentifier(last, YES)) {
+        [tokens addObject:last.lowercaseString];
+        [labels addObject:@"Last registered device"];
+    }
+    if (ApolloWatcherProbeValidIdentifier(synthetic, YES) && ![tokens containsObject:synthetic.lowercaseString]) {
+        [tokens addObject:synthetic.lowercaseString];
+        [labels addObject:@"Stored Bark synthetic device"];
+    }
+    NSString *summary = [NSString stringWithFormat:@"Backend configured: Yes\nBark active: %@\nActive Reddit account: %@\nStored device token: %@\nStored Bark token: %@\nAccount lookup: %@",
+        ApolloBarkModeActive() ? @"Yes" : @"No", ApolloActiveAccountUsername().length ? @"Yes" : @"No",
+        ApolloWatcherProbeValidIdentifier(last, YES) ? @"Present" : @"Missing or invalid",
+        ApolloWatcherProbeValidIdentifier(synthetic, YES) ? @"Present" : @"Missing or invalid",
+        accountID.length ? @"Explicit Reddit ID" : @"Backend single-account lookup"];
+    if (tokens.count == 0) {
+        ApolloLog(@"[WatcherDiag] manual probe stopped: no valid stored device token");
+        [self showAlertWithTitle:@"Watcher API Diagnostics" message:[summary stringByAppendingString:@"\n\nNo existing valid token. No request sent; no token generated."]];
+        return;
+    }
+    NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    config.URLCache = nil;
+    config.HTTPCookieStorage = nil;
+    config.URLCredentialStorage = nil;
+    config.HTTPShouldSetCookies = NO;
+    config.timeoutIntervalForRequest = 10;
+    config.timeoutIntervalForResource = 15;
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:config delegate:[ApolloWatcherProbeSessionDelegate new] delegateQueue:nil];
+    UIAlertController *spinner = [UIAlertController alertControllerWithTitle:@"Testing Watcher API…" message:@"Read-only request" preferredStyle:UIAlertControllerStyleAlert];
+    [self presentViewController:spinner animated:YES completion:^{
+        NSMutableArray<NSString *> *results = [NSMutableArray array];
+        for (NSUInteger i = 0; i < tokens.count; i++) [results addObject:@""];
+        dispatch_group_t group = dispatch_group_create();
+        for (NSUInteger i = 0; i < tokens.count; i++) {
+            NSString *label = labels[i];
+            NSURLComponents *components = [NSURLComponents componentsWithURL:base resolvingAgainstBaseURL:NO];
+            components.path = accountID.length
+                ? [NSString stringWithFormat:@"/v1/device/%@/account/%@/watchers", tokens[i], accountID]
+                : [NSString stringWithFormat:@"/v1/device/%@/account/watchers", tokens[i]];
+            components.query = nil;
+            components.fragment = nil;
+            NSURL *url = components.URL;
+            if (!url) { results[i] = [label stringByAppendingString:@": Invalid request URL"]; continue; }
+            NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:10];
+            request.HTTPMethod = @"GET";
+            [request setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+            dispatch_group_enter(group);
+            [[session dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+                NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)response).statusCode : 0;
+                id json = (!error && data.length && data.length <= 1024 * 1024)
+                    ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+                BOOL array = [json isKindOfClass:NSArray.class];
+                NSInteger count = array ? (NSInteger)[(NSArray *)json count] : -1;
+                NSString *outcome;
+                if (error) outcome = [NSString stringWithFormat:@"Network error %ld", (long)error.code];
+                else if (status == 200 && array) outcome = [NSString stringWithFormat:@"HTTP 200 — %ld watchers found", (long)count];
+                else if (status == 400 && !accountID.length) outcome = @"HTTP 400 — single-account lookup failed; retry with an explicit Reddit ID.";
+                else if (status == 405 || status == 404) outcome = [NSString stringWithFormat:@"HTTP %ld — endpoint not available; verify backend version or use explicit Reddit ID.", (long)status];
+                else if (status == 200) outcome = @"HTTP 200 — response is not a watcher array.";
+                else outcome = [NSString stringWithFormat:@"HTTP %ld", (long)status];
+                ApolloLog(@"[WatcherDiag] manual probe candidate=%lu explicitAccount=%d status=%ld count=%ld errorCode=%ld", (unsigned long)i, accountID.length > 0, (long)status, (long)count, (long)(error ? error.code : 0));
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    results[i] = [NSString stringWithFormat:@"%@: %@", label, outcome];
+                    dispatch_group_leave(group);
+                });
+            }] resume];
+        }
+        dispatch_group_notify(group, dispatch_get_main_queue(), ^{
+            [session finishTasksAndInvalidate];
+            NSString *message = [NSString stringWithFormat:@"%@\n\n%@", summary, [results componentsJoinedByString:@"\n\n"]];
+            [spinner dismissViewControllerAnimated:YES completion:^{
+                [self showAlertWithTitle:@"Watcher API Diagnostics" message:message];
+            }];
+        });
+    }];
 }
 
 - (void)testNotificationBackendConnection {
