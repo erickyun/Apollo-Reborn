@@ -12,8 +12,11 @@ NSString *sRedditClientId = @"";
 NSString *sRedditClientSecret = @"";
 NSString *sRedirectURI = @"";
 NSString *sUserAgent = @"";
-BOOL ApolloBarkModeActive(void) { return NO; }
-NSURL *ApolloBarkEffectivePushURL(void) { return nil; }
+static BOOL sTestBarkActive = NO;
+static NSString *sTestPinnedToken = nil;
+BOOL ApolloBarkModeActive(void) { return sTestBarkActive; }
+NSString *ApolloBarkPinnedDeviceTokenHex(void) { return sTestPinnedToken; }
+NSURL *ApolloBarkEffectivePushURL(void) { return [NSURL URLWithString:@"https://bark.example/test"]; }
 ApolloAccountCredentialEntry *ApolloAccountCredentialsFor(__unused NSString *username) { return nil; }
 
 static NSUserDefaults *sTestDefaults;
@@ -114,6 +117,46 @@ static void TestLiveActivityAvatarOptIn(void) {
     Require([ApolloRewriteRequestForNotificationBackend(device) valueForHTTPHeaderField:@"X-Apollo-Live-Activity-Avatars"] == nil, "other endpoints must not carry the avatar flag");
 }
 
+static NSMutableURLRequest *DeviceRequest(NSString *url, NSString *method) {
+    NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
+    r.HTTPMethod = method;
+    return r;
+}
+
+static void TestBarkDeviceProtection(void) {
+    SetConfiguration(Configuration(1));
+    sTestBarkActive = YES;
+    sTestPinnedToken = [@"a" stringByPaddingToLength:64 withString:@"a" startingAtIndex:0];
+    NSMutableURLRequest *legacyDelete = DeviceRequest(@"https://apollonotifications.com/v1/device/old", @"DELETE");
+    NSMutableURLRequest *customDelete = DeviceRequest(@"https://backend-1.example:8443/v1/device/old", @"DELETE");
+    NSMutableURLRequest *otherDelete = DeviceRequest(@"https://other.example/v1/device/old", @"DELETE");
+    NSMutableURLRequest *watcherDelete = DeviceRequest(@"https://apollonotifications.com/v1/device/old/account/user/watcher/7", @"DELETE");
+    Require(ApolloShouldProtectBarkDeviceDelete(legacyDelete), "legacy device delete must be blocked");
+    Require(ApolloShouldProtectBarkDeviceDelete(customDelete), "direct device delete must be blocked");
+    Require(!ApolloShouldProtectBarkDeviceDelete(otherDelete), "unrelated hosts must be unaffected");
+    Require(!ApolloShouldProtectBarkDeviceDelete(watcherDelete), "individual watcher delete must remain possible");
+    NSURLRequest *get = DeviceRequest(@"https://apollonotifications.com/v1/device/old/account/user/watchers", @"GET");
+    NSString *expected = [NSString stringWithFormat:@"/v1/device/%@/account/user/watchers", sTestPinnedToken];
+    Require([ApolloRewriteRequestForNotificationBackend(get).URL.path isEqualToString:expected], "watcher route must use verified identity");
+    Require([ApolloRewriteRequestForNotificationBackend(legacyDelete).URL.path isEqualToString:legacyDelete.URL.path], "device delete must never be redirected to the pin");
+
+    NSMutableURLRequest *registration = DeviceRequest(@"https://apollonotifications.com/v1/device", @"POST");
+    NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"apnsToken":@"old", @"sandbox":@NO} options:0 error:NULL];
+    NSData *patched = ApolloBarkPinnedRegistrationData(registration, data);
+    NSDictionary *body = [NSJSONSerialization JSONObjectWithData:patched options:0 error:NULL];
+    Require([body[@"apnsToken"] isEqual:sTestPinnedToken] && [body[@"sandbox"] isEqual:@NO], "upload body must pin device identity without changing other fields");
+    registration.HTTPBody = data;
+    NSURLRequest *rewritten = ApolloRewriteRequestForNotificationBackend(registration);
+    NSDictionary *augmented = [NSJSONSerialization JSONObjectWithData:rewritten.HTTPBody options:0 error:NULL];
+    Require([augmented[@"apnsToken"] isEqual:sTestPinnedToken] && [augmented[@"transport"] isEqual:@"bark"], "inline registration must pin identity and preserve Bark transport");
+    Require(ApolloBarkPinnedRegistrationData(otherDelete, data) == nil, "unrelated request bodies must not be touched");
+
+    sTestBarkActive = NO;
+    sTestPinnedToken = nil;
+    Require(!ApolloShouldProtectBarkDeviceDelete(legacyDelete), "non-Bark device deletion must remain unchanged");
+    Require([ApolloRewriteRequestForNotificationBackend(get).URL.path isEqualToString:get.URL.path], "non-Bark identity must remain unchanged");
+}
+
 static void TestConcurrentSettingsAndRewrites(void) {
     SetConfiguration(Configuration(1));
     dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
@@ -156,6 +199,7 @@ int main(void) {
         IMP originalDefaults = method_setImplementation(standardDefaults, (IMP)TestStandardUserDefaults);
         TestSettingsChangesAndRetainedValues();
         TestLiveActivityAvatarOptIn();
+        TestBarkDeviceProtection();
         TestConcurrentSettingsAndRewrites();
         method_setImplementation(standardDefaults, originalDefaults);
         [sTestDefaults removePersistentDomainForName:sTestDomain];
