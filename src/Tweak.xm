@@ -2737,6 +2737,65 @@ static void ApolloImgurRetryAlbumViaTextProxy(NSString *albumID,
                                     completionHandler, directData, directResponse, directError);
 }
 
+// Temporary, read-only diagnostics for the native watcher list. Never log
+// full URLs, request bodies, response bodies, account IDs or device tokens.
+static NSArray<NSString *> *ApolloWatcherDiagnosticRoute(NSURLRequest *request) {
+    if (!request || ![request.HTTPMethod.uppercaseString isEqualToString:@"GET"]) return nil;
+    NSArray<NSString *> *p = [request.URL.path componentsSeparatedByString:@"/"];
+    if ((p.count != 6 && p.count != 7) ||
+        ![p[1] isEqualToString:@"v1"] || ![p[2] isEqualToString:@"device"] ||
+        ![p[4] isEqualToString:@"account"] || ![p.lastObject isEqualToString:@"watchers"]) return nil;
+    return p;
+}
+
+static void ApolloWatcherDiagnosticObserve(NSURLRequest *request, NSString *stage) {
+    NSArray<NSString *> *p = ApolloWatcherDiagnosticRoute(request);
+    if (!p) return;
+    NSURL *url = request.URL;
+    NSURL *backend = ApolloNotificationBackendBaseURL();
+    NSString *host = url.host.lowercaseString;
+    BOOL legacy = [host isEqualToString:@"apollopushserver.xyz"] ||
+        [host isEqualToString:@"apollonotifications.com"] ||
+        [host isEqualToString:@"beta.apollonotifications.com"];
+    BOOL custom = host.length && [host isEqualToString:backend.host.lowercaseString] &&
+        ((url.port == nil && backend.port == nil) || [url.port isEqual:backend.port]) &&
+        [url.scheme.lowercaseString isEqualToString:backend.scheme.lowercaseString];
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *last = [defaults stringForKey:UDKeyLastDeviceTokenHex];
+    NSString *synthetic = [defaults stringForKey:UDKeyBarkSyntheticDeviceToken];
+    NSString *device = p[3];
+    BOOL matchesLast = last.length && [device caseInsensitiveCompare:last] == NSOrderedSame;
+    BOOL matchesSynthetic = synthetic.length && [device caseInsensitiveCompare:synthetic] == NSOrderedSame;
+    ApolloLog(@"[WatcherDiag] %@ GET host=%@ backendConfigured=%d route=%@ tokenPresent=%d lastTokenPresent=%d matchesLast=%d syntheticPresent=%d matchesSynthetic=%d accountPresent=%d",
+              stage, custom ? @"custom" : (legacy ? @"legacy" : @"other"),
+              backend != nil, p.count == 7 ? @"explicit-account" : @"sole-account",
+              device.length > 0, last.length > 0, matchesLast, synthetic.length > 0,
+              matchesSynthetic, p.count == 7 && p[5].length > 0);
+}
+
+static void ApolloWatcherDiagnosticResponse(NSData *data, NSURLResponse *response, NSError *error) {
+    NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class] ?
+        ((NSHTTPURLResponse *)response).statusCode : 0;
+    // Parse only a bounded diagnostic copy; the native callback receives the
+    // original bytes unchanged. Never print JSON fields or error descriptions.
+    id json = nil;
+    if (data.length > 0 && data.length <= 1024 * 1024)
+        json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    BOOL array = [json isKindOfClass:NSArray.class];
+    ApolloLog(@"[WatcherDiag] completion status=%ld bytes=%lu jsonArray=%d count=%ld errorCode=%ld",
+              (long)status, (unsigned long)data.length, array,
+              array ? (long)[(NSArray *)json count] : -1L, (long)(error ? error.code : 0));
+}
+
+typedef void (^ApolloWatcherDiagnosticCompletion)(NSData *, NSURLResponse *, NSError *);
+static ApolloWatcherDiagnosticCompletion ApolloWatcherDiagnosticWrap(NSURLRequest *request, ApolloWatcherDiagnosticCompletion completion) {
+    if (!completion || !ApolloWatcherDiagnosticRoute(request)) return completion;
+    return ^(NSData *data, NSURLResponse *response, NSError *error) {
+        ApolloWatcherDiagnosticResponse(data, response, error);
+        completion(data, response, error);
+    };
+}
+
 %hook NSURLSession
 
 // Async image loaders (PINRemoteImage etc.) send no User-Agent on imgchest
@@ -2755,6 +2814,7 @@ static void ApolloImgurRetryAlbumViaTextProxy(NSString *albumID,
 }
 
 - (NSURLSessionDataTask *)dataTaskWithRequest:(NSURLRequest *)request {
+    ApolloWatcherDiagnosticObserve(request, @"create-delegate");
     ApolloRedditCaptureBearerTokenFromRequest(request, @"NSURLSession dataTaskWithRequest:");
     ApolloDeletedCommentsHandleRequestObservation(request, @"dataTaskWithRequest:");
     ApolloDeletedCommentsInstallDelegateTransformerIfNeeded((NSURLSession *)self, request);
@@ -2857,6 +2917,8 @@ static void ApolloImgurRetryAlbumViaTextProxy(NSString *albumID,
 
 // Imgur Delete and album creation
 - (NSURLSessionDataTask*)dataTaskWithRequest:(NSURLRequest*)request completionHandler:(void (^)(NSData*, NSURLResponse*, NSError*))completionHandler {
+    ApolloWatcherDiagnosticObserve(request, @"create-completion");
+    completionHandler = ApolloWatcherDiagnosticWrap(request, completionHandler);
     ApolloRedditCaptureBearerTokenFromRequest(request, @"NSURLSession dataTaskWithRequest:completionHandler:");
     ApolloDeletedCommentsHandleRequestObservation(request, @"dataTaskWithRequest:completionHandler:");
 
@@ -3024,6 +3086,8 @@ static void ApolloImgurRetryAlbumViaTextProxy(NSString *albumID,
 // "Unproxy" Imgur requests
 - (NSURLSessionDataTask *)dataTaskWithURL:(NSURL *)url completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completionHandler {
     NSURLRequest *observeRequest = url ? [NSURLRequest requestWithURL:url] : nil;
+    ApolloWatcherDiagnosticObserve(observeRequest, @"create-url-completion");
+    completionHandler = ApolloWatcherDiagnosticWrap(observeRequest, completionHandler);
     ApolloDeletedCommentsHandleRequestObservation(observeRequest, @"dataTaskWithURL:completionHandler:");
 
     if ([url.host isEqualToString:@"apollogur.download"]) {
@@ -3165,8 +3229,10 @@ static void ApolloImgurRetryAlbumViaTextProxy(NSString *albumID,
     // URL, redirect requests targeting the three legacy Apollo push hosts to
     // their own backend before the blocklist drops them. With no URL set this
     // returns nil and the legacy block-and-drop behavior below applies.
+    ApolloWatcherDiagnosticObserve(request, @"resume-before-rewrite");
     NSURLRequest *notifBackendRequest = ApolloRewriteRequestForNotificationBackend(request);
     if (notifBackendRequest) {
+        ApolloWatcherDiagnosticObserve(notifBackendRequest, @"resume-after-rewrite");
         [self setValue:notifBackendRequest forKey:@"_originalRequest"];
         [self setValue:notifBackendRequest forKey:@"_currentRequest"];
         %orig;
@@ -3533,6 +3599,19 @@ static void ApolloInstallNotificationsUnavailableOverlay(UIViewController *contr
               reason == ApolloNotificationsUnavailableReasonNoBackend ? @"no notification backend configured" : @"no aps-environment entitlement");
 }
 
+// Observe the native watcher controller without assuming a Swift mangled
+// class name. This hook only logs appearances; it never changes view state.
+%hook UIViewController
+- (void)viewDidAppear:(BOOL)animated {
+    %orig;
+    NSString *name = NSStringFromClass(self.class);
+    if ([name rangeOfString:@"Apollo" options:NSCaseInsensitiveSearch].location != NSNotFound &&
+        [name rangeOfString:@"Watcher" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+        ApolloLog(@"[WatcherDiag] native watcher screen appeared");
+    }
+}
+%end
+
 %hook _TtC6Apollo27NotificationsViewController
 - (void)viewDidLoad {
     %orig;
@@ -3540,6 +3619,7 @@ static void ApolloInstallNotificationsUnavailableOverlay(UIViewController *contr
 }
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
+    ApolloLog(@"[WatcherDiag] notifications screen appeared backend=%d bark=%d pushEntitlement=%d", ApolloIsNotificationBackendConfigured(), ApolloBarkModeActive(), ApolloPushNotificationsSupported());
     ApolloInstallNotificationsUnavailableOverlay((UIViewController *)self);
 }
 %end
