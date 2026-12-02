@@ -3354,10 +3354,15 @@ static void ApolloImgurRetryAlbumViaTextProxy(NSString *albumID,
                       sent.HTTPMethod ?: @"GET", sent.URL.path, dotJSONPath);
         }
     }
+    if (!error && [task.response isKindOfClass:NSHTTPURLResponse.class]) {
+        // ServerBuddy discards 422 headers, but both native save alerts display
+        // a thrown URLSession error's localizedDescription.
+        error = ApolloWatcherResponseError(sent, (NSHTTPURLResponse *)task.response);
+    }
     if (sWebJSONEnabled) {
         ApolloWebJSONNoteResponse(sent, task.response);
     }
-    %orig;
+    %orig(error);
 }
 
 %end
@@ -3568,6 +3573,61 @@ static void ApolloInstallNotificationsUnavailableOverlay(UIViewController *contr
               (long)reason,
               reason == ApolloNotificationsUnavailableReasonNoBackend ? @"no notification backend configured" : @"no aps-environment entitlement");
 }
+
+@interface ApolloWatcherRegex : NSObject
++ (NSString *)validationMessage:(NSString *)keyword;
++ (NSString *)saveError:(NSObject *)composer;
+@end
+
+typedef BOOL (^ApolloWatcherValidation)(BOOL nativeEnabled);
+static char kApolloWatcherValidation;
+
+%hook UIAlertAction
+- (void)setEnabled:(BOOL)enabled {
+    ApolloWatcherValidation validate = objc_getAssociatedObject(self, &kApolloWatcherValidation);
+    %orig(validate ? validate(enabled) : enabled);
+}
+%end
+
+%hook _TtC6Apollo29WatcherComposerViewController
+- (void)presentViewController:(UIViewController *)controller animated:(BOOL)animated completion:(void (^)(void))completion {
+    // Stock FancyTextEntryController checks 2..<25 on every edit, then its Add
+    // action copies textFields.first.text verbatim to criteria.titleKeywords.
+    // Keep both that action and the value Apollo preloads when editing.
+    if ([controller isKindOfClass:UIAlertController.class] && [controller.title isEqual:@"Title Contains"]) {
+        UIAlertController *alert = (UIAlertController *)controller;
+        UITextField *field = alert.textFields.firstObject;
+        for (UIAlertAction *action in alert.actions) {
+            if (!field || action.style != UIAlertActionStyleDefault) continue;
+            __weak UIAlertController *weakAlert = alert;
+            NSString *originalMessage = alert.message;
+            ApolloWatcherValidation validate = ^BOOL(BOOL nativeEnabled) {
+                UIAlertController *editor = weakAlert;
+                NSString *message = [ApolloWatcherRegex validationMessage:editor.textFields.firstObject.text ?: @""];
+                NSString *detail = message ? (message.length ? message : @"Match the post title using this regular expression.") : originalMessage;
+                if (![editor.message isEqual:detail]) editor.message = detail;
+                return message ? !message.length : nativeEnabled;
+            };
+            objc_setAssociatedObject(action, &kApolloWatcherValidation, validate, OBJC_ASSOCIATION_COPY_NONATOMIC);
+            [action setEnabled:action.isEnabled]; // Apply to an existing regex before the first edit.
+        }
+    }
+    %orig;
+}
+
+- (void)saveBarButtonItemTappedWithSender:(id)sender {
+    UIViewController *composer = (UIViewController *)self;
+    NSString *error = [ApolloWatcherRegex saveError:composer];
+    if (error) {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Subreddit Watcher"
+            message:error preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [composer presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+    %orig;
+}
+%end
 
 %hook _TtC6Apollo27NotificationsViewController
 - (void)viewDidLoad {

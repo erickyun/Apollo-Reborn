@@ -24,6 +24,8 @@ NSString *ApolloNotificationBackendRegistrationToken(void);
 // port replaced by the configured backend. Path, query, method, headers, and
 // body are preserved unchanged. Returns nil if no rewrite is needed.
 NSURLRequest *ApolloRewriteRequestForNotificationBackend(NSURLRequest *request);
+// Returns the backend reason for a regex watcher write rejected with HTTP 422.
+NSError *ApolloWatcherResponseError(NSURLRequest *request, NSHTTPURLResponse *response);
 // Exact device-delete guard (does not match individual watcher deletes).
 BOOL ApolloShouldProtectBarkDeviceDelete(NSURLRequest *request);
 // Replace only a recognized native device registration JSON payload while

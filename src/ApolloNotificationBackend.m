@@ -260,6 +260,35 @@ static BOOL ApolloIsConfiguredBackendURL(NSURL *url) {
         ((url.port == nil && base.port == nil) || [url.port isEqual:base.port]);
 }
 
+NSError *ApolloWatcherResponseError(NSURLRequest *request, NSHTTPURLResponse *response) {
+    if (response.statusCode != 422) return nil;
+    NSString *reason = [response valueForHTTPHeaderField:@"X-Apollo-Error"];
+    if (!reason.length || !ApolloIsConfiguredBackendURL(response.URL) ||
+        ![response.URL isEqual:request.URL]) return nil;
+
+    NSArray<NSString *> *path = request.URL.path.pathComponents;
+    if (path.count < 7 || ![path[1] isEqual:@"v1"] || ![path[2] isEqual:@"device"] ||
+        ![path[4] isEqual:@"account"]) return nil;
+    BOOL create = path.count == 7 && [request.HTTPMethod isEqual:@"POST"] &&
+        ([path[6] isEqual:@"watcher"] || [path[6] isEqual:@"watchers"]);
+    BOOL edit = path.count == 8 && [path[6] isEqual:@"watcher"] &&
+        ([request.HTTPMethod isEqual:@"PATCH"] || [request.HTTPMethod isEqual:@"PUT"]);
+    if (!create && !edit) return nil;
+
+    // The contract's regex-specific error also identifies the mode if CFNetwork
+    // has discarded the HTTPBody by the time the task completes.
+    if (![reason hasPrefix:@"invalid regex:"]) {
+        if (!request.HTTPBody.length) return nil;
+        id body = [NSJSONSerialization JSONObjectWithData:request.HTTPBody options:0 error:NULL];
+        id criteria = [body isKindOfClass:NSDictionary.class] ? body[@"criteria"] : nil;
+        id keyword = [criteria isKindOfClass:NSDictionary.class] ? criteria[@"keyword"] : nil;
+        if (![keyword isKindOfClass:NSString.class] ||
+            ![[[keyword stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
+                lowercaseString] hasPrefix:@"regex:"]) return nil;
+    }
+    return [NSError errorWithDomain:@"ApolloWatcherError" code:422 userInfo:@{NSLocalizedDescriptionKey:reason}];
+}
+
 BOOL ApolloShouldProtectBarkDeviceDelete(NSURLRequest *request) {
     if (!request || ![request.HTTPMethod.uppercaseString isEqual:@"DELETE"]) return NO;
     if (!ApolloBarkModeActive() && !ApolloBarkPinnedDeviceTokenHex()) return NO;

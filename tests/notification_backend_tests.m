@@ -123,6 +123,26 @@ static NSMutableURLRequest *DeviceRequest(NSString *url, NSString *method) {
     return r;
 }
 
+static void TestWatcherWriteResponses(void) {
+    SetConfiguration(Configuration(1));
+    NSString *base = @"https://apollonotifications.com/v1/device/test/account/user/";
+    for (NSArray *route in @[@[@"POST", @"watchers"], @[@"POST", @"watcher"],
+                              @[@"PATCH", @"watcher/7"], @[@"PUT", @"watcher/7"]]) {
+        NSMutableURLRequest *request = DeviceRequest([base stringByAppendingString:route[1]], route[0]);
+        for (NSString *keyword in @[@"Official Teaser", @"Official Teaser, Season Teaser", @"  ReGeX:(A, B)\\b  "]) {
+            request.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{@"type": @"subreddit",
+                @"criteria": @{@"keyword": keyword}} options:0 error:NULL];
+            NSURLRequest *sent = ApolloRewriteRequestForNotificationBackend(request);
+            Require([sent.HTTPBody isEqualToData:request.HTTPBody], "watcher JSON must survive create/edit verbatim");
+            NSHTTPURLResponse *response = [[NSHTTPURLResponse alloc] initWithURL:sent.URL statusCode:422
+                HTTPVersion:@"HTTP/1.1" headerFields:@{@"x-apollo-error": @"test rejection"}];
+            NSString *reason = ApolloWatcherResponseError(sent, response).localizedDescription;
+            Require([keyword hasPrefix:@"  ReGeX:"] ? [reason isEqual:@"test rejection"] : reason == nil,
+                "only regex watcher writes use the backend reason");
+        }
+    }
+}
+
 static void TestBarkDeviceProtection(void) {
     SetConfiguration(Configuration(1));
     sTestBarkActive = YES;
@@ -200,6 +220,7 @@ int main(void) {
         TestSettingsChangesAndRetainedValues();
         TestLiveActivityAvatarOptIn();
         TestBarkDeviceProtection();
+        TestWatcherWriteResponses();
         TestConcurrentSettingsAndRewrites();
         method_setImplementation(standardDefaults, originalDefaults);
         [sTestDefaults removePersistentDomainForName:sTestDomain];
