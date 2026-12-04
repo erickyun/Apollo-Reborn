@@ -1,5 +1,5 @@
-// Fullscreen media keeps native aspect-fit, zoom, and pan behavior while
-// excluding the presenting page's trailing tab rail from its fit calculation.
+// Duo feed and comments media sizing. The fullscreen viewer's fit lives in
+// ApolloMedia.xm.
 #import <UIKit/UIKit.h>
 #import "ApolloDuoCompatibility.h"
 #import "ApolloMediaHinge.h"
@@ -8,6 +8,7 @@
 #import "ApolloTextureDecls.h"
 #import "ApolloState.h"
 #import "ApolloCommon.h"
+#import "ApolloClasses.h"
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <math.h>
@@ -253,6 +254,21 @@ static BOOL ApolloDuoMediaUpdateViewport(UITableView *table) {
     return changed;
 }
 
+// Reports a cell's new size through Texture's container path: the table
+// re-measures the node, sets its frame and requeries the row height in one
+// pass. setNeedsLayout alone waits for the node's own layout pass; when a
+// row-height query measures it first, the row grows but the node keeps its old
+// frame and its content is cut off at that height. Does nothing when no table
+// hosts the cell.
+static void ApolloDuoMediaRelayoutHostedCell(ASDisplayNode *cell) {
+    SEL interactionDelegate = @selector(interactionDelegate);
+    SEL invalidateSize = @selector(_rootNodeDidInvalidateSize);
+    if (![cell respondsToSelector:interactionDelegate] || ![cell respondsToSelector:invalidateSize]) return;
+    id container = ((id (*)(id, SEL))objc_msgSend)(cell, interactionDelegate);
+    if (!ApolloClassASTableView || ![container isKindOfClass:ApolloClassASTableView]) return;
+    ((void (*)(id, SEL))objc_msgSend)(cell, invalidateSize);
+}
+
 static void ApolloDuoMediaInvalidateChangedCells(UITableView *table) {
     id tableNode = ((id (*)(id, SEL))objc_msgSend)(table, NSSelectorFromString(@"tableNode"));
     NSArray *cells = nil;
@@ -267,11 +283,14 @@ static void ApolloDuoMediaInvalidateChangedCells(UITableView *table) {
         if (objc_getAssociatedObject(cell, &kApolloDuoFeedGeometryKey) == geometry
             && (!rich || (measuredHeight && fabs(measuredHeight.doubleValue - geometry.height) <= 0.5))) continue;
         // A parent/child may hold a valid Texture layout for the same width.
-        // Invalidate it through ASCellNode's native size-update transaction.
+        // setNeedsLayout reapplies the cell's layout even when only the column
+        // moves and the size stays the same; the container path resizes the
+        // cell and its row when the size changes.
         ASDisplayNode *album = ApolloDuoMediaObjectIvar(rich, "albumThumbnailsNode");
         [album invalidateCalculatedLayout];
         [rich invalidateCalculatedLayout];
         [cell setNeedsLayout];
+        ApolloDuoMediaRelayoutHostedCell(cell);
     }
 }
 
@@ -603,32 +622,6 @@ static id ApolloDuoFeedLayoutSpec(id spec, CGFloat availableWidth, ApolloDuoFeed
         return ApolloDuoMediaLimitSpec(spec, @[], @[], height, range.max.width);
     }
     return spec && narrowed ? ApolloDuoMediaCentered(spec) : spec;
-}
-%end
-
-// Native SMScrollView::_setMinimumZoomScaleToFit subtracts safeAreaInsets
-// from its viewport before fitting (Apollo 1.15.11, 0x100042e08). On Duo the
-// fullscreen viewer inherits the presenting tab controller's trailing rail
-// inset, although the rail is not part of the viewer. The transition uses the
-// full bounds, then this native fit shrinks even a square image by 84pt.
-// Correct the geometry read at its source. Keep native aspect-fit, zoom and
-// pan behavior; tall images should not be forcibly cropped to fill the width.
-%hook SMScrollView
-- (UIEdgeInsets)safeAreaInsets {
-    UIEdgeInsets insets = %orig;
-    if (ApolloDuoCurrentMode() == ApolloDuoModePhone) return insets;
-    Class viewerClass = NSClassFromString(@"_TtC6Apollo21MediaViewerController");
-    BOOL fullscreenImage = [(id)((UIScrollView *)self).delegate isKindOfClass:viewerClass];
-    if (!fullscreenImage) {
-        for (UIResponder *next = ((UIView *)self).nextResponder; next; next = next.nextResponder) {
-            if ([next isKindOfClass:viewerClass]) { fullscreenImage = YES; break; }
-        }
-    }
-    if (fullscreenImage) {
-        insets.left = 0.0;
-        insets.right = 0.0;
-    }
-    return insets;
 }
 %end
 
