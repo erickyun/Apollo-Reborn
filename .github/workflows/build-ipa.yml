@@ -20,10 +20,10 @@ on:
           - macos-15
           - macos-15-intel
       apollo_ipa_url:
-        description: 'Direct URL to a decrypted Apollo IPA or prepared Apollo base IPA'
+        description: 'Direct URL to a released Apollo Reborn IPA (same version as control) or a decrypted stock Apollo IPA'
         required: true
         type: string
-        default: 'https://downloads.apolloreborn.app/apollobase.ipa'
+        default: 'https://github.com/Apollo-Reborn/Apollo-Reborn/releases/download/v1.15.11_4.3.0/Apollo-Reborn-4.3.0.ipa'
       inject_tweak:
         description: 'Build and inject the Apollo-Reborn tweak'
         required: false
@@ -160,16 +160,37 @@ jobs:
           xcodegen --version
 
       - name: Download Apollo IPA
+        id: base
         run: |
           curl -L --fail --retry 3 "${{ github.event.inputs.apollo_ipa_url }}" -o Apollo.ipa
           unzip -t Apollo.ipa >/dev/null
           echo "Apollo.ipa size: $(wc -c < Apollo.ipa) bytes"
+          # A released Reborn IPA already loads ApolloReborn.dylib, so this
+          # build's dylib has to replace it, never be injected next to it.
+          PREPARED="false"
+          if unzip -Z1 Apollo.ipa | grep -Eq '^Payload/[^/]+\.app/Frameworks/ApolloReborn\.dylib$'; then
+            PREPARED="true"
+            unzip -p Apollo.ipa 'Payload/*.app/Info.plist' > base-Info.plist
+            BASE_VERSION=$(plutil -extract CFBundleShortVersionString raw -o - base-Info.plist)
+            TWEAK_VERSION=$(sed -n 's/^Version: //p' control | sed -E 's/-[0-9]+$//')
+            if [ "$BASE_VERSION" != "$TWEAK_VERSION" ]; then
+              echo "Error: base IPA is Apollo Reborn $BASE_VERSION but this source is $TWEAK_VERSION" >&2
+              exit 1
+            fi
+          fi
+          echo "prepared=$PREPARED" >> "$GITHUB_OUTPUT"
+          echo "Released Apollo Reborn IPA as base: $PREPARED"
 
       - name: Inject tweak
         if: inputs.inject_tweak
         run: |
           DEB="${{ steps.locate_deb.outputs.deb_path }}"
-          if [ "${{ github.event.inputs.no_extensions }}" == "true" ]; then
+          if [ "${{ steps.base.outputs.prepared }}" == "true" ]; then
+            # Swap the dylibs in place; widgets and extensions stay as released.
+            # Not build-ipa.sh: its cyan fallback could inject a second copy.
+            echo "Replacing the tweak in the released IPA..."
+            bash ./scripts/inject-deb-local.sh --ipa Apollo.ipa --deb "$DEB" -o injected.ipa
+          elif [ "${{ github.event.inputs.no_extensions }}" == "true" ]; then
             echo "Injecting tweak (no extensions) with cyan..."
             cyan -i Apollo.ipa -f "$DEB" -o injected.ipa -e
             python3 scripts/register-backup-document.py injected.ipa
@@ -191,7 +212,7 @@ jobs:
           echo "Injected Apollo.ipa size: $(wc -c < Apollo.ipa) bytes"
 
       - name: Collect widget debug symbols
-        if: inputs.inject_tweak && github.event.inputs.no_extensions != 'true'
+        if: inputs.inject_tweak && github.event.inputs.no_extensions != 'true' && steps.base.outputs.prepared != 'true'
         run: |
           WIDGET_DSYM="widgets/build/Build/Products/Release-iphoneos/ApolloRebornWidgets.appex.dSYM"
           if [ ! -d "$WIDGET_DSYM" ]; then
@@ -307,6 +328,41 @@ jobs:
               exit 1
             fi
           fi
+
+      - name: Validate injected tweak
+        if: inputs.inject_tweak
+        run: |
+          rm -rf verify && mkdir verify
+          unzip -q "${{ steps.patch.outputs.output_ipa }}" -d verify
+          APP=$(find verify/Payload -maxdepth 1 -name '*.app' -type d | head -1)
+          LOADS=$(otool -L "$APP/$(plutil -extract CFBundleExecutable raw -o - "$APP/Info.plist")")
+          for lib in ApolloReborn.dylib libFLEX.dylib; do
+            FILES=$(find "$APP" -name "$lib" | wc -l | tr -d ' ')
+            COUNT=$(grep -c "/$lib " <<< "$LOADS" || true)
+            if [ "$FILES" != 1 ] || [ "$COUNT" != 1 ]; then
+              echo "Error: $lib has $FILES file(s) and $COUNT load command(s), expected 1 of each" >&2
+              exit 1
+            fi
+          done
+          if [ -d "$APP/ApolloReborn.bundle" ] && [ -d "$APP/ApolloRebornResources" ]; then
+            echo "Error: tweak resources are bundled twice" >&2
+            exit 1
+          fi
+          # Defaults keys of this fork's own tweaks (usernames, Bark identity).
+          for key in ApolloHidePostCommentUsernames ApolloBarkVerifiedDeviceIdentity; do
+            if ! grep -aq "$key" "$APP/Frameworks/ApolloReborn.dylib"; then
+              echo "Error: $key is missing from the injected tweak" >&2
+              exit 1
+            fi
+          done
+          # A different bundle id would install as a new app and lose settings.
+          ID=$(plutil -extract CFBundleIdentifier raw -o - "$APP/Info.plist")
+          if [ "$ID" != "com.christianselig.Apollo" ]; then
+            echo "Error: unexpected bundle id $ID" >&2
+            exit 1
+          fi
+          echo "Tweak injected once; bundle id $ID"
+          rm -rf verify
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

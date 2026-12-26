@@ -238,11 +238,21 @@ strip_arm64e_from_substrate_in_app "$app_bundle"
 
 resource_bundle="$tmpdir/deb/Library/Application Support/ApolloReborn/ApolloReborn.bundle"
 if [[ -d "$resource_bundle" ]]; then
+    # A released IPA (cyan) already carries ApolloReborn.bundle: refresh it in
+    # place instead of shipping every resource twice.
     resource_dest="$app_bundle/ApolloRebornResources"
+    if [[ -d "$app_bundle/ApolloReborn.bundle" ]]; then
+        resource_dest="$app_bundle/ApolloReborn.bundle"
+    fi
     mkdir -p "$resource_dest"
     rsync -a "$resource_bundle/" "$resource_dest/"
     echo "Copied ApolloReborn resources into app bundle"
 fi
+
+# The tweak inside is no longer the official one, so drop a release's variant
+# stamp: with it, the in-app updater would offer the official IPA and replace
+# this build's own tweaks.
+/usr/libexec/PlistBuddy -c "Delete :ARBuildVariant" "$plist_path" 2>/dev/null || true
 
 python3 "$SCRIPT_DIR/register-backup-document.py" "$app_bundle"
 
