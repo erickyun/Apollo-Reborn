@@ -196,6 +196,12 @@ static CGImageRef ApolloSnowStarImage(void) {
 }
 
 - (void)apollo_startSnowing {
+    // Start ten seconds in, so flakes are already drifting down the top half
+    // of the sheet as the header lands instead of all entering at the top.
+    [self apollo_startSnowingSecondsIn:10.0];
+}
+
+- (void)apollo_startSnowingSecondsIn:(CFTimeInterval)secondsIn {
     _wanted = YES;
     if (_snowing) return;
     if (UIAccessibilityIsReduceMotionEnabled()) {
@@ -204,13 +210,11 @@ static CGImageRef ApolloSnowStarImage(void) {
     }
     _snowing = YES;
     [self apollo_installCells];
-    // Start ten seconds in, so flakes are already drifting down the top half
-    // of the sheet as the header lands instead of all entering at the top.
     // beginTime is in the superlayer's clock. The emitter's own clock already
     // carries the previous beginTime, so converting into it would push a
     // restart (Reduce Motion switched back off) far into the past.
     CAEmitterLayer *emitter = [self apollo_emitter];
-    emitter.beginTime = [emitter.superlayer convertTime:CACurrentMediaTime() fromLayer:nil] - 10.0;
+    emitter.beginTime = [emitter.superlayer convertTime:CACurrentMediaTime() fromLayer:nil] - secondsIn;
     [self setNeedsLayout];
     [self layoutIfNeeded];
     ApolloLog(@"[Snow] Snowfall started across %.0fx%.0f (birth rate x%.2f)",
@@ -218,8 +222,17 @@ static CGImageRef ApolloSnowStarImage(void) {
 }
 
 - (void)apollo_setDensity:(CGFloat)density {
-    _density = MAX(0.05, density);
+    _density = MAX(0.0, density);
     [self setNeedsLayout];
+}
+
+// A flake crosses a phone-tall view in under 20 s and an open iPhone Duo in
+// under 30, so starting that far in shows the view as full as this density
+// ever gets it.
+- (void)apollo_refill {
+    if (!_snowing) return;
+    [self apollo_clearSnow];
+    [self apollo_startSnowingSecondsIn:30.0];
 }
 
 // Stops and clears the flakes already falling, not just new ones.
@@ -268,6 +281,12 @@ void ApolloSnowStopSnowfall(UIView *snowfallView) {
 void ApolloSnowSetSnowfallDensity(UIView *snowfallView, CGFloat density) {
     if ([snowfallView isKindOfClass:[ApolloSnowfallView class]]) {
         [(ApolloSnowfallView *)snowfallView apollo_setDensity:density];
+    }
+}
+
+void ApolloSnowRefillSnowfall(UIView *snowfallView) {
+    if ([snowfallView isKindOfClass:[ApolloSnowfallView class]]) {
+        [(ApolloSnowfallView *)snowfallView apollo_refill];
     }
 }
 
@@ -463,6 +482,12 @@ static CGPoint ApolloSnowCapUnderside(CGPoint a, CGPoint b, CGPoint center, BOOL
         CGFloat cx = dripLeft + slot * (i + 0.3 + 0.4 * ApolloSnowCapRandom(&state));
         CGFloat w = MIN(slot * 0.3, 3.5 + 3.0 * ApolloSnowCapRandom(&state));
         CGFloat L = MIN(maxDrip, (0.3 + 0.7 * ApolloSnowCapRandom(&state)) * maxDrip);
+        // A round button has no room for a drip. As one stretches (a morph, a tab
+        // bar shrinking to its pill) a full-length drip would hang as a thin
+        // sliver, so drips shrink away as their slot narrows.
+        CGFloat room = MIN(1.0, MAX(0.0, (slot - 14.0) / 16.0));
+        w *= room;
+        L *= room;
         // A gentle wave up to the drip.
         [path addQuadCurveToPoint:CGPointMake(cx + w, face)
                      controlPoint:CGPointMake((cursor + cx + w) / 2.0, face + 0.5 + 2.5 * ApolloSnowCapRandom(&state))];
@@ -591,9 +616,13 @@ UIView *ApolloSnowMakeFloatingCap(CGFloat cornerRadius, BOOL compact, uint32_t s
 }
 
 void ApolloSnowPlaceCap(UIView *capView, UIView *target) {
+    if (!capView.superview) return;
+    ApolloSnowPlaceCapOverFrame(capView, target, [target convertRect:target.bounds toView:capView.superview]);
+}
+
+void ApolloSnowPlaceCapOverFrame(UIView *capView, UIView *target, CGRect frame) {
     if (![capView isKindOfClass:ApolloSnowCapView.class] || !capView.superview) return;
     ApolloSnowCapView *cap = (ApolloSnowCapView *)capView;
-    CGRect frame = [target convertRect:target.bounds toView:cap.superview];
     CGFloat rise = [cap apollo_rise], inset = [cap apollo_inset];
     CGRect capFrame = CGRectMake(CGRectGetMinX(frame) - inset, CGRectGetMinY(frame) - (rise + kApolloSnowCapHeadroom),
                                  CGRectGetWidth(frame) + 2 * inset, rise + kApolloSnowCapHeadroom + [cap apollo_hang]);

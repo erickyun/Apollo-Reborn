@@ -20,8 +20,14 @@ UIView *ApolloSnowMakeSnowfallView(void);
 void ApolloSnowStartSnowfall(UIView *snowfallView);
 // Stops and clears the flakes already falling.
 void ApolloSnowStopSnowfall(UIView *snowfallView);
-// Birth-rate multiplier: 1 is the What's New sheet's density, lower is sparser.
+// Birth-rate multiplier: 1 is the What's New sheet's density, lower is sparser
+// and 0 lets the flakes already falling finish with none after them. New
+// flakes come at the new rate at once; the ones on screen fall on as they were.
 void ApolloSnowSetSnowfallDensity(UIView *snowfallView, CGFloat density);
+// Clears the snow and starts it again as if it had been falling at its density
+// for a while, so a changed density shows over the whole view straight away.
+// Does nothing unless snow is falling.
+void ApolloSnowRefillSnowfall(UIView *snowfallView);
 
 // Puts a cap of snow on `target`, a rounded rect with the given corner radius:
 // a lumpy mound along its top edge that drapes over the corners and drips a
@@ -40,6 +46,9 @@ UIView *ApolloSnowAddCap(UIView *target, UIView *container, CGFloat cornerRadius
 // reshapes it onto the new target; placing it where it already is does nothing.
 UIView *ApolloSnowMakeFloatingCap(CGFloat cornerRadius, BOOL compact, uint32_t seed);
 void ApolloSnowPlaceCap(UIView *cap, UIView *target);
+// Places a floating cap over `frame`, in its superview's coordinates: where
+// `target` shows on screen when that isn't its own frame (mid-animation).
+void ApolloSnowPlaceCapOverFrame(UIView *cap, UIView *target, CGRect frame);
 // The view a cap sits on.
 UIView *_Nullable ApolloSnowCapTarget(UIView *cap);
 

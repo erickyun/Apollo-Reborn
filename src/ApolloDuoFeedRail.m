@@ -9,6 +9,7 @@
 #import "ApolloCommon.h"
 #import "ApolloFollowingSection.h"
 #import "ApolloMultiredditEdit.h"
+#import "ApolloSpelling.h"
 #import "ApolloState.h"
 
 // The panel sits 12pt in from the display's top and bottom, like the
@@ -254,6 +255,7 @@ static UIImage *ApolloDuoFeedRailGlyph(UIImage *source) {
     // and the spoken label still say it is a user.
     NSString *username = ApolloDuoFeedRailUsername(subreddit);
     if (!(self = [self initWithTitle:username ?: subreddit])) return nil;
+    ApolloSpellingSetExcluded(self.label, YES); // a name, not our text
     self.avatar = YES;
     self.subreddit = subreddit;
     self.accessibilityLabel = username ? subreddit : [@"r/" stringByAppendingString:subreddit];
@@ -507,7 +509,7 @@ static UIImage *ApolloDuoFeedRailGlyph(UIImage *source) {
     for (NSNumber *index in ApolloFeedShortcutVisibleIndexes()) {
         if (index.integerValue <= 2 || self.showsModerator) [shortcuts addObject:index];
     }
-    NSInteger style = sSubredditFeedIconStyle;
+    NSInteger style = ApolloFeedShortcutActiveIconStyle();
     NSMutableArray<NSString *> *names = [NSMutableArray array];
     for (id name in [NSUserDefaults.standardUserDefaults arrayForKey:UDKeyApolloFavoriteSubreddits] ?: @[]) {
         if ([name isKindOfClass:NSString.class] && [name length]) [names addObject:name];

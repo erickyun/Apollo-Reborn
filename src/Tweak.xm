@@ -27,6 +27,7 @@
 #import "ApolloBarkNotifications.h"
 #import "ApolloLiquidGlassIconSelectionState.h"
 #import "ApolloState.h"
+#import "ApolloPiPPolicy.h"
 #import "ApolloDuoRail.h"
 #import "ApolloDuoCompatibility.h"
 #import "ApolloTranslation.h"
@@ -55,6 +56,7 @@
 #import "ApolloWebSessionLoginViewController.h"
 #import "ApolloMessageDraftStore.h"
 #import "ApolloAccountCredentials.h"
+#import "ApolloAnimeTrackerAuth.h"
 #import "ApolloRedditTracking.h"
 #import "ApolloPerAccountFavorites.h"
 #import "ApolloFavoritesSorting.h"
@@ -2061,6 +2063,8 @@ void ApolloPrepareRandomNSFWSubredditSource(
 %end
 
 static const char kARScheme     = '\0';
+// A session that is not Apollo's Reddit sign-in (Anime Lookup's tracker sign-in).
+static const char kARForeignSession = '\0';
 static const char kARAuthURL    = '\0';
 static const char kARCompletion = '\0';
 // On a sign-in session: the completion Apollo passed in, before our wrapper.
@@ -2273,6 +2277,15 @@ static void ApolloExplainMissingRedditAPIKey(UIWindow *window) {
 - (instancetype)initWithURL:(NSURL *)URL
         callbackURLScheme:(NSString *)callbackURLScheme
         completionHandler:(void (^)(NSURL *, NSError *))completionHandler {
+    // Anime Lookup's AniList / MyAnimeList sign-in is not a Reddit sign-in:
+    // nothing below (the Reddit OAuth bookkeeping, the WKWebView sheet, the
+    // missing-API-key alert) applies to it. -start sees no associated URL or
+    // completion on such a session and goes straight to the system sheet.
+    if (ApolloAnimeTrackerOwnsAuthURL(URL)) {
+        id session = %orig;
+        objc_setAssociatedObject(session ?: self, &kARForeignSession, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return session;
+    }
     sRelayedSafariSignInPage = nil;
     sRelayedSafariSignInRedirectURI = nil;
 
@@ -2320,6 +2333,7 @@ static void ApolloExplainMissingRedditAPIKey(UIWindow *window) {
 }
 
 - (BOOL)start {
+    if (objc_getAssociatedObject(self, &kARForeignSession)) return %orig;   // not a Reddit sign-in
     NSURL *authURL = objc_getAssociatedObject(self, &kARAuthURL);
     void (^completion)(NSURL *, NSError *) = objc_getAssociatedObject(self, &kARCompletion);
 
@@ -3662,6 +3676,19 @@ NSString *ApolloRandomPickExcluding(BOOL nsfw, NSString *excluded) {
 @interface __NSCFLocalSessionTask : NSObject <NSCopying, NSProgressReporting>
 @end
 
+// Mixpanel's uploads are blocked (blockedUrls), so skip the one it starts each
+// time you leave Apollo. All this method does is open a background task and end
+// it once that upload is done. The upload runs on a low-priority queue, so on a
+// busy device the task could stay open until iOS's ~30 s limit, where iOS can
+// close Apollo.
+%hook _TtC8Mixpanel16MixpanelInstance
+
+- (void)applicationDidEnterBackground:(id)notification {
+    ApolloLog(@"[BlockedURLs] skipped Mixpanel's upload on leaving");
+}
+
+%end
+
 %hook __NSCFLocalSessionTask
 
 - (void)_onqueue_resume {
@@ -3713,9 +3740,19 @@ NSString *ApolloRandomPickExcluding(BOOL nsfw, NSString *excluded) {
     NSURL *requestURL = request.URL;
     NSString *requestString = requestURL.absoluteString;
 
-    // Drop blocked URLs
+    // Drop blocked URLs. Nothing is sent, and the task never answers.
+    //
+    // Mixpanel is the exception: it waits for each upload with no timeout, so
+    // its first one, at launch, held up its queue for the rest of the session,
+    // and every later upload (one a minute) stayed in memory behind it.
+    // Cancelling still sends nothing, but the upload fails at once and Mixpanel
+    // spaces out its own retries, up to 10 minutes apart.
     for (NSString *blockedUrl in blockedUrls) {
         if ([requestString containsString:blockedUrl]) {
+            if ([blockedUrl isEqualToString:@"api.mixpanel.com"]) {
+                ApolloLog(@"[BlockedURLs] cancelled a Mixpanel upload");
+                [(NSURLSessionTask *)self cancel];
+            }
             return;
         }
     }
@@ -4403,6 +4440,14 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
                                     UDKeyHolidaySnowfallEnabled: @NO,
                                     UDKeyHolidaySnowCapEnabled: @NO,
                                     UDKeyHolidayTabIconsEnabled: @NO,
+                                    UDKeyHolidayFeedIconsEnabled: @NO,
+                                    UDKeyHolidaySnowfallAmount: @0.5,
+                                    UDKeyHolidayButtonsEnabled: @NO,
+                                    UDKeyHolidayCrystalLoaderEnabled: @NO,
+                                    UDKeyHolidayCandyCaneThreadsEnabled: @NO,
+                                    UDKeyHolidayPeppermintJumpEnabled: @NO,
+                                    UDKeyHolidayHollyFlairsEnabled: @NO,
+                                    UDKeyHolidayLightsEnabled: @NO,
                                     UDKeyAutomaticBackupIntervalDays: @3,
                                     UDKeyAutomaticBackupDestination: @0,
                                     UDKeyCrashCaptureEnabled: @YES,
@@ -4422,7 +4467,6 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
                                     UDKeyPerAccountFavoritesEnabled: @NO,
                                     UDKeySortFavoritesAlphabetically: @NO,
                                     UDKeyModernSubredditDividers: @YES,
-                                    UDKeyShowDeletedComments: @NO,
                                     UDKeyTapToRevealDeletedComments: @NO,
                                     UDKeyPassiveDeletedComments: @NO,
                                     UDKeyEnableFlairColors: @NO,
@@ -4439,8 +4483,11 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
                                     UDKeyDevvitInteractivePosts: @NO,
                                     UDKeyDevvitFeedWidgets: @YES,
                                     UDKeyFloatingPostTabs: @NO,
+                                    UDKeyAnimeLookupEnabled: @NO,
+                                    UDKeyAnimeTrackerLinks: @YES,
                                     UDKeyFloatingPostTabsMagnet: @YES,
                                     UDKeyFloatingPostTabsPreview: @YES,
+                                    UDKeyFloatingPostTabsOutside: @NO,
                                     UDKeyPreferredGIFFallbackFormat: @1,
                                     UDKeyUnmuteCommentsVideos: @0,
                                     UDKeyUnmuteFeedVideos: @0,
@@ -4461,6 +4508,7 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
                                     UDKeyLinkPreviewBodyMode: @(ApolloLinkPreviewModeFull),
                                     UDKeyLinkPreviewCommentsMode: @(ApolloLinkPreviewModeFull),
                                     UDKeyLinkPreviewPreviewPinned: @YES,
+                                    UDKeyEditorToolbarPreviewPinned: @YES,
                                     UDKeyLinkPreviewCardColor: @(ApolloLinkPreviewCardColorNeutral),
                                     UDKeyImageUploadProvider: @(ImageUploadProviderImgur),
                                     UDKeyCommentLinkHost: @(CommentLinkHostOff),
@@ -4502,6 +4550,7 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
                                     UDKeyHideTopBarOnScroll: @NO,
                                     UDKeyTabBarCollapseSide: @0,
                                     UDKeyKeepSearchBarInPlace: @NO,
+                                    UDKeySearchBarMode: @(ApolloSearchBarModeOn),
                                     UDKeyIPadTabBarBottom: @NO,
                                     UDKeySettingsIconAppearance: @(ApolloSettingsIconAppearanceLight),
                                     UDKeyTabBarSwipeNavigation: @NO,
@@ -4544,6 +4593,8 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
                                     UDKeyMicrosoftTranslateRegion: @"",
                                     UDKeyTranslationSkipLanguages: @[],
                                     UDKeyAppleTranslateSheet: @NO,
+                                    UDKeyComposerTranslateButton: @YES,
+                                    UDKeyComposerTranslateEngine: @"auto",
                                     UDKeyEnableAISummaries: @NO,
                                     UDKeyEnableAIPostSummaries: @YES,
                                     UDKeyEnableAICommentSummaries: @YES,
@@ -4563,6 +4614,9 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
                                     UDKeyPictureInPictureSkipButtons: @NO,
                                     UDKeyPictureInPictureSkipSeconds: @10,
                                     UDKeyPictureInPictureProgressBar: @NO,
+                                    UDKeyPictureInPictureSoundConflict: @(ApolloPiPSoundConflictClosePiP),
+                                    UDKeyPictureInPictureUnmuteOnOpen: @(ApolloPiPUnmuteOnOpenNever),
+                                    UDKeyPictureInPictureReturnToPost: @YES,
                                     UDKeyTagFilterEnabled: @NO,
                                     UDKeyNSFWBlurOverride: @0,
                                     UDKeyTagFilterMode: @"blur",
@@ -4593,6 +4647,17 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
     sHolidaySnowfallEnabled = [standardDefaults boolForKey:UDKeyHolidaySnowfallEnabled];
     sHolidaySnowCapEnabled = [standardDefaults boolForKey:UDKeyHolidaySnowCapEnabled];
     sHolidayTabIconsEnabled = [standardDefaults boolForKey:UDKeyHolidayTabIconsEnabled];
+    sHolidayFeedIconsEnabled = [standardDefaults boolForKey:UDKeyHolidayFeedIconsEnabled];
+    sHolidaySnowfallAmount = [standardDefaults doubleForKey:UDKeyHolidaySnowfallAmount];
+    // 0 is never stored (the slider's 0 switches Snowfall off), so anything
+    // outside the range is a damaged value: back to the shipped amount.
+    if (!(sHolidaySnowfallAmount > 0.0 && sHolidaySnowfallAmount <= 1.0)) sHolidaySnowfallAmount = 0.5;
+    sHolidayButtonsEnabled = [standardDefaults boolForKey:UDKeyHolidayButtonsEnabled];
+    sHolidayCrystalLoaderEnabled = [standardDefaults boolForKey:UDKeyHolidayCrystalLoaderEnabled];
+    sHolidayCandyCaneThreadsEnabled = [standardDefaults boolForKey:UDKeyHolidayCandyCaneThreadsEnabled];
+    sHolidayPeppermintJumpEnabled = [standardDefaults boolForKey:UDKeyHolidayPeppermintJumpEnabled];
+    sHolidayHollyFlairsEnabled = [standardDefaults boolForKey:UDKeyHolidayHollyFlairsEnabled];
+    sHolidayLightsEnabled = [standardDefaults boolForKey:UDKeyHolidayLightsEnabled];
     sAutomaticBackupIntervalDays = [standardDefaults integerForKey:UDKeyAutomaticBackupIntervalDays];
     if (![@[@1, @3, @7] containsObject:@(sAutomaticBackupIntervalDays)]) {
         sAutomaticBackupIntervalDays = 3;
@@ -4619,16 +4684,16 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
     // Off the main thread; see the header.
     ApolloRedditTrackingForgetStoredCookies();
     sBlockAnnouncements = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyBlockAnnouncements];
-    sShowDeletedComments = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyShowDeletedComments];
     sTapToRevealDeletedComments = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyTapToRevealDeletedComments];
-    sPassiveDeletedComments = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyPassiveDeletedComments];
-    // Always Show and Passive are one-or-the-other (the settings screen
-    // enforces it on toggle); normalize any stale both-on state — Always
-    // Show wins, matching the comments-menu logic.
-    if (sShowDeletedComments && sPassiveDeletedComments) {
-        sPassiveDeletedComments = NO;
-        [[NSUserDefaults standardUserDefaults] setBool:NO forKey:UDKeyPassiveDeletedComments];
+    // "Always Show" is gone: it asked the archive about every post opened.
+    // Whoever had it on keeps the feature, now turned on per post. Checked at
+    // every launch because a restored backup can bring the old value back.
+    if ([[NSUserDefaults standardUserDefaults] boolForKey:UDKeyShowDeletedComments]) {
+        [[NSUserDefaults standardUserDefaults] removeObjectForKey:UDKeyShowDeletedComments];
+        [[NSUserDefaults standardUserDefaults] setBool:YES forKey:UDKeyPassiveDeletedComments];
+        ApolloLog(@"[DeletedComments] Moved Always Show to the per-post setting");
     }
+    sPassiveDeletedComments = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyPassiveDeletedComments];
     sFeedTextPostThumbnails = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyFeedTextPostThumbnails];
     sRestoreReadingSession = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyRestoreReadingSession];
     sFeedGalleryCarousel = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyFeedGalleryCarousel];
@@ -4640,8 +4705,11 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
     sDevvitInteractivePosts = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyDevvitInteractivePosts];
     sDevvitFeedWidgets = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyDevvitFeedWidgets];
     sFloatingPostTabs = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyFloatingPostTabs];
+    sAnimeLookup = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyAnimeLookupEnabled];
+    sAnimeTrackerLinks = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyAnimeTrackerLinks];
     sFloatingPostTabsMagnet = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyFloatingPostTabsMagnet];
     sFloatingPostTabsPreview = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyFloatingPostTabsPreview];
+    sFloatingPostTabsOutside = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyFloatingPostTabsOutside];
     sPreferredGIFFallbackFormat = ([[NSUserDefaults standardUserDefaults] integerForKey:UDKeyPreferredGIFFallbackFormat] == 0) ? 0 : 1;
     sReadPostMaxCount = [[NSUserDefaults standardUserDefaults] integerForKey:UDKeyReadPostMaxCount];
     sUnmuteCommentsVideos = [[NSUserDefaults standardUserDefaults] integerForKey:UDKeyUnmuteCommentsVideos];
@@ -4859,6 +4927,9 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
     }
     sTabBarHideStyle = (ApolloTabBarHideStyle)storedTabBarHideStyle;
     sKeepSearchBarInPlace = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyKeepSearchBarInPlace];
+    NSInteger searchBarMode = [standardDefaults integerForKey:UDKeySearchBarMode];
+    sSearchBarMode = searchBarMode >= ApolloSearchBarModeOn && searchBarMode <= ApolloSearchBarModeOff
+        ? searchBarMode : ApolloSearchBarModeOn;
     sIPadTabBarBottom = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyIPadTabBarBottom];
     NSInteger settingsIconAppearance = [standardDefaults integerForKey:UDKeySettingsIconAppearance];
     sSettingsIconAppearance = settingsIconAppearance >= ApolloSettingsIconAppearanceSystem && settingsIconAppearance <= ApolloSettingsIconAppearanceDark
@@ -4930,8 +5001,16 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
     sSubredditListEnhancements = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeySubredditListEnhancements];
     sSubredditFeedIconStyle = [standardDefaults integerForKey:UDKeySubredditFeedIconStyle];
     sSubredditFeedLayout = [standardDefaults integerForKey:UDKeySubredditFeedLayout];
+    if (sSubredditFeedIconStyle == ApolloSubredditFeedIconStyleHoliday) {
+        // Holiday used to be picked as an Icon Style. It is the Holiday theme's
+        // Subreddit List Icons switch now, so carry the choice over once.
+        sHolidayFeedIconsEnabled = YES;
+        [standardDefaults setBool:YES forKey:UDKeyHolidayFeedIconsEnabled];
+        sSubredditFeedIconStyle = ApolloSubredditFeedIconStyleClassic;
+        [standardDefaults setInteger:sSubredditFeedIconStyle forKey:UDKeySubredditFeedIconStyle];
+    }
     if (sSubredditFeedIconStyle < ApolloSubredditFeedIconStyleClassic ||
-        sSubredditFeedIconStyle > ApolloSubredditFeedIconStyleHoliday) {
+        sSubredditFeedIconStyle > ApolloSubredditFeedIconStyleMonochrome) {
         sSubredditFeedIconStyle = ApolloSubredditFeedIconStyleClassic;
         [standardDefaults setInteger:sSubredditFeedIconStyle forKey:UDKeySubredditFeedIconStyle];
     }
@@ -5019,6 +5098,8 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
     }
 
     sAppleTranslateSheet = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyAppleTranslateSheet];
+    sComposerTranslateButton = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyComposerTranslateButton];
+    sComposerTranslateEngine = [[NSUserDefaults standardUserDefaults] stringForKey:UDKeyComposerTranslateEngine] ?: @"auto";
 
     // Web JSON: read the flag here, but defer the keychain-backed
     // cookie/modhash/username hydration until AFTER the SecItem fishhooks are
@@ -5109,6 +5190,20 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
         [standardDefaults setInteger:sPiPSkipSeconds forKey:UDKeyPictureInPictureSkipSeconds];
     }
     sPiPProgressBar = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyPictureInPictureProgressBar];
+    // Sound settings: clamp through the policy's mappers (out-of-range -> the
+    // registered default) and write the clamped value back when it changed.
+    NSInteger storedSoundConflict = [[NSUserDefaults standardUserDefaults] integerForKey:UDKeyPictureInPictureSoundConflict];
+    sPiPSoundConflict = ApolloPiPSoundConflictFromStored(storedSoundConflict);
+    if (sPiPSoundConflict != storedSoundConflict) {
+        [standardDefaults setInteger:sPiPSoundConflict forKey:UDKeyPictureInPictureSoundConflict];
+    }
+    NSInteger storedUnmuteOnOpen = [[NSUserDefaults standardUserDefaults] integerForKey:UDKeyPictureInPictureUnmuteOnOpen];
+    sPiPUnmuteOnOpen = ApolloPiPUnmuteOnOpenFromStored(storedUnmuteOnOpen);
+    if (sPiPUnmuteOnOpen != storedUnmuteOnOpen) {
+        [standardDefaults setInteger:sPiPUnmuteOnOpen forKey:UDKeyPictureInPictureUnmuteOnOpen];
+    }
+    // PiP return-to-post toggle (registered default YES).
+    sPiPReturnToPost = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyPictureInPictureReturnToPost];
 
     // Tag filter feature hydration.
     sNSFWBlurOverride = [[NSUserDefaults standardUserDefaults] integerForKey:UDKeyNSFWBlurOverride];
