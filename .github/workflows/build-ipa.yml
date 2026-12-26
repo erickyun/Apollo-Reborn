@@ -13,12 +13,13 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: 'macOS build host (macos-26 is the fallback when macos-15 stays queued)'
+        description: 'macOS build host (use another one when the ARM hosts stay queued)'
         type: choice
         default: macos-15
         options:
           - macos-15
           - macos-26
+          - macos-15-intel
       apollo_ipa_url:
         description: 'Direct URL to a released Apollo Reborn IPA (same version as control) or a decrypted stock Apollo IPA'
         required: true
@@ -72,7 +73,7 @@ concurrency:
 jobs:
   build:
     name: Build IPA
-    runs-on: ${{ inputs.runner == 'macos-26' && 'macos-26' || 'macos-15' }}
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     permissions:
       contents: write
 
@@ -94,7 +95,21 @@ jobs:
           fi
 
       - name: Install build dependencies
-        run: brew install ldid dpkg make
+        run: |
+          if [ "$(uname -m)" = "arm64" ]; then
+            brew install ldid dpkg make
+          else
+            # Homebrew has no Intel bottles anymore: ldid and dpkg would compile
+            # OpenSSL and more from source. Use ldid's own release binary; Theos
+            # packages with its bundled dm.pl, so dpkg isn't needed.
+            brew install make
+            mkdir -p "$RUNNER_TEMP/bin"
+            curl -L --fail --retry 3 -o "$RUNNER_TEMP/bin/ldid" \
+              https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus7/ldid_macosx_x86_64
+            echo "9d46e0feedf96e399edfca09872802ba21e729f79c01927ad25ea2b0a35bca23  $RUNNER_TEMP/bin/ldid" | shasum -a 256 -c -
+            chmod +x "$RUNNER_TEMP/bin/ldid"
+            echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          fi
 
       - name: Add GNU make to PATH
         run: echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
@@ -137,28 +152,6 @@ jobs:
         if: inputs.inject_tweak
         run: bash ./scripts/collect-debug-symbols.sh --label rootful --output-dir ./dist/symbols
 
-      - name: Install cyan injector
-        if: inputs.inject_tweak
-        run: |
-          # cyan (pyzule-rw) injector; not the unrelated PyPI "cyan". A venv is
-          # needed because the runner's Homebrew Python is PEP 668 externally
-          # managed. Used directly for no-extensions and as build-ipa.sh fallback.
-          python3 -m venv "$RUNNER_TEMP/cyan-venv"
-          "$RUNNER_TEMP/cyan-venv/bin/python" -m pip install --upgrade pip
-          "$RUNNER_TEMP/cyan-venv/bin/python" -m pip install \
-            "https://github.com/asdfzxcvbn/pyzule-rw/archive/refs/tags/v1.4.4.zip"
-          echo "$RUNNER_TEMP/cyan-venv/bin" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/cyan-venv/bin/cyan" --help >/dev/null
-          echo "cyan installed: $RUNNER_TEMP/cyan-venv/bin/cyan"
-
-      - name: Install xcodegen
-        # Only the with-extensions path injects widgets (below), so xcodegen is
-        # only needed when injecting a tweak without the no-extensions flag.
-        if: inputs.inject_tweak && github.event.inputs.no_extensions != 'true'
-        run: |
-          brew install xcodegen
-          xcodegen --version
-
       - name: Download Apollo IPA
         id: base
         run: |
@@ -180,6 +173,28 @@ jobs:
           fi
           echo "prepared=$PREPARED" >> "$GITHUB_OUTPUT"
           echo "Released Apollo Reborn IPA as base: $PREPARED"
+
+      - name: Install cyan injector
+        if: inputs.inject_tweak && steps.base.outputs.prepared != 'true'
+        run: |
+          # cyan (pyzule-rw) injector; not the unrelated PyPI "cyan". A venv is
+          # needed because the runner's Homebrew Python is PEP 668 externally
+          # managed. Used directly for no-extensions and as build-ipa.sh fallback.
+          python3 -m venv "$RUNNER_TEMP/cyan-venv"
+          "$RUNNER_TEMP/cyan-venv/bin/python" -m pip install --upgrade pip
+          "$RUNNER_TEMP/cyan-venv/bin/python" -m pip install \
+            "https://github.com/asdfzxcvbn/pyzule-rw/archive/refs/tags/v1.4.4.zip"
+          echo "$RUNNER_TEMP/cyan-venv/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/cyan-venv/bin/cyan" --help >/dev/null
+          echo "cyan installed: $RUNNER_TEMP/cyan-venv/bin/cyan"
+
+      - name: Install xcodegen
+        # Only the with-extensions path injects widgets (below), so xcodegen is
+        # only needed when injecting a tweak without the no-extensions flag.
+        if: inputs.inject_tweak && github.event.inputs.no_extensions != 'true' && steps.base.outputs.prepared != 'true'
+        run: |
+          brew install xcodegen
+          xcodegen --version
 
       - name: Inject tweak
         if: inputs.inject_tweak
